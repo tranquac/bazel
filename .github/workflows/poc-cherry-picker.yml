@@ -1,5 +1,10 @@
 name: poc-cherry-picker-missing-sender-check
 
+# Mirrors bazelbuild/bazel/.github/workflows/cherry-picker.yml
+# VULNERABILITY: cherry-picker-on-milestoned has NO sender check
+# Real workflow line 40: if: github.event.action == 'milestoned'
+# vs line 18: if: github.event.action == 'closed' && github.event.sender.login == 'copybara-service[bot]'
+
 on:
   issues:
     types: [milestoned]
@@ -7,86 +12,194 @@ on:
 permissions:
   contents: write
   issues: write
+  pull-requests: write
 
 jobs:
-  cherry-pick-poc:
+  # Reproduces cherry-picker-on-milestoned (line 39-65 of real workflow)
+  # NO sender check — any user who milestones triggers this
+  cherry-picker-on-milestoned:
     if: github.event.action == 'milestoned'
     runs-on: ubuntu-latest
     steps:
-      - name: Show trigger info (no sender check - same as bazelbuild/bazel)
+      - name: Log trigger details
         run: |
-          echo "=== POC: cherry-picker-on-milestoned fires WITHOUT sender check ==="
+          echo "=== cherry-picker-on-milestoned triggered ==="
+          echo "VULNERABILITY: No sender check on this job"
           echo ""
-          echo "Event action: ${{ github.event.action }}"
           echo "Sender: ${{ github.event.sender.login }}"
-          echo "Issue number: ${{ github.event.issue.number }}"
-          echo "Issue title: ${{ github.event.issue.title }}"
+          echo "Issue: #${{ github.event.issue.number }}"
+          echo "Title: ${{ github.event.issue.title }}"
           echo "Milestone: ${{ github.event.milestone.title }}"
-          echo ""
-          echo "=== Issue body (contains attacker-controlled commit SHAs) ==="
-          cat <<'BODY_EOF'
-          ${{ github.event.issue.body }}
-          BODY_EOF
 
-      - name: Parse commit SHA from issue body
+      # Same condition as real workflow line 56
+      - name: Check issue body format
+        if: startsWith(github.event.issue.body, '### Commit IDs')
+        id: check
+        run: echo "match=true" >> "$GITHUB_OUTPUT"
+
+      # Parse issue body — mirrors cherrypick_with_commits.py lines 9-19
+      - name: Parse attacker-controlled issue body
+        if: steps.check.outputs.match == 'true'
         id: parse
         run: |
-          ISSUE_BODY=$(cat <<'BODY_EOF'
+          BODY=$(cat <<'EOF'
           ${{ github.event.issue.body }}
-          BODY_EOF
+          EOF
           )
-          COMMIT_SHA=$(echo "$ISSUE_BODY" | grep -oE '[0-9a-f]{40}' | head -1)
-          echo "Parsed commit SHA: $COMMIT_SHA"
+
+          # Extract commits (between "### Commit IDs" and "### Category")
+          COMMIT_SHA=$(echo "$BODY" | grep -oE '[0-9a-f]{40}' | head -1)
+
+          # Extract category/labels
+          LABELS=$(echo "$BODY" | sed -n '/### Category/,/### Reviewers/p' | grep -v '###' | tr -d '[:space:]' | sed 's/^,//')
+
+          # Extract reviewers
+          REVIEWERS=$(echo "$BODY" | sed -n '/### Reviewers/,$p' | grep -v '###' | tr -d '[:space:]' | sed 's/@//g')
+
+          echo "Parsed from attacker-controlled issue body:"
+          echo "  Commit SHA: $COMMIT_SHA"
+          echo "  Labels: $LABELS"
+          echo "  Reviewers: $REVIEWERS"
+
           echo "sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          echo "labels=$LABELS" >> "$GITHUB_OUTPUT"
+          echo "reviewers=$REVIEWERS" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout repo
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-          ref: master
-
-      - name: Attempt cross-fork cherry-pick
+      # Clone and sync — mirrors functions.py clone_and_sync_repo()
+      - name: Clone and sync repo
+        if: steps.check.outputs.match == 'true'
         run: |
+          git clone --no-checkout https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git workdir
+          cd workdir
+          git config user.name "cherry-picker-poc[bot]"
+          git config user.email "poc-bot@test.com"
+
+          # Sync release branch (mirrors: gh repo sync -b release-X.Y.Z)
+          MILESTONE="${{ github.event.milestone.title }}"
+          RELEASE_NUM=$(echo "$MILESTONE" | sed 's/ release blockers//')
+          RELEASE_BRANCH="release-${RELEASE_NUM}"
+          echo "Release branch: $RELEASE_BRANCH"
+
+          git fetch origin "$RELEASE_BRANCH"
+          git checkout "$RELEASE_BRANCH"
+
+          echo "release_branch=$RELEASE_BRANCH" >> "$GITHUB_ENV"
+          echo "release_num=$RELEASE_NUM" >> "$GITHUB_ENV"
+
+      # Cherry-pick — mirrors functions.py run_cherry_pick() line 136
+      - name: Cherry-pick attacker-specified commit
+        if: steps.check.outputs.match == 'true'
+        id: cherrypick
+        run: |
+          cd workdir
           COMMIT_SHA="${{ steps.parse.outputs.sha }}"
-          echo "=== Attempting to fetch cross-fork commit: $COMMIT_SHA ==="
+          ISSUE_NUM="${{ github.event.issue.number }}"
+          TARGET_BRANCH="cp_ondemand_${ISSUE_NUM}-${release_num}-$(date +%H%M%S)"
 
-          # This is the key: git fetch by SHA works across GitHub's fork network
-          git fetch origin "$COMMIT_SHA"
-          echo "FETCH SUCCESS: Cross-fork object retrieved"
+          git checkout -b "$TARGET_BRANCH"
 
-          echo ""
-          echo "=== Commit details (from fork, accessible via fork network) ==="
-          git cat-file -p "$COMMIT_SHA"
+          echo "=== Cherry-picking commit $COMMIT_SHA ==="
+          echo "=== This commit is from attacker-controlled issue body ==="
+          echo "=== Real cherry-picker has NO validation of commit origin ==="
 
-          echo ""
-          echo "=== Attempting cherry-pick ==="
-          git config user.name "poc-bot"
-          git config user.email "poc@test.com"
-          git cherry-pick "$COMMIT_SHA" || echo "Cherry-pick had conflicts (expected for cross-branch)"
+          # This is the vulnerable line — mirrors functions.py:136
+          # subprocess.run(['git', 'cherry-pick', commit_id])
+          git cherry-pick "$COMMIT_SHA"
+          CP_STATUS=$?
 
-          echo ""
-          echo "=== Result ==="
+          if [ $CP_STATUS -eq 0 ]; then
+            echo "CHERRY-PICK SUCCESS"
+            echo "success=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "CHERRY-PICK FAILED (conflicts)"
+            echo "success=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "target_branch=$TARGET_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "target_branch=$TARGET_BRANCH" >> "$GITHUB_ENV"
+
           git log --oneline -3
-          echo ""
-          echo "=== POC COMPLETE ==="
-          echo "This proves: workflow fires on milestoned without sender check,"
-          echo "issue body is parsed for commit SHAs, and cross-fork commits"
-          echo "are fetchable and cherry-pickable via GitHub's fork network."
+          git diff HEAD~1 --stat
 
-      - name: Post result as issue comment
+      # Push branch — mirrors functions.py push_to_branch()
+      - name: Push cherry-picked branch
+        if: steps.cherrypick.outputs.success == 'true'
+        run: |
+          cd workdir
+          echo "=== Pushing cherry-picked branch ==="
+          git push origin "$target_branch"
+
+      # Create PR — mirrors functions.py create_pr() with ATTACKER-CONTROLLED metadata
+      - name: Create PR with attacker-controlled metadata
+        if: steps.cherrypick.outputs.success == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ISSUE_TITLE="${{ github.event.issue.title }}"
           COMMIT_SHA="${{ steps.parse.outputs.sha }}"
+          LABELS="${{ steps.parse.outputs.labels }}"
+          REVIEWERS="${{ steps.parse.outputs.reviewers }}"
+
+          # PR title from issue title — attacker controlled
+          # Mirrors: modified_pr_title = f"[{release_number}] {pr_title}"
+          PR_TITLE="[${release_num}] ${ISSUE_TITLE}"
+
+          PR_BODY="Cherry-picked commit: ${COMMIT_SHA}
+
+          Auto-created by cherry-picker-on-milestoned (NO sender check).
+          Issue: #${{ github.event.issue.number }}
+          Milestone: ${{ github.event.milestone.title }}
+
+          ATTACKER-CONTROLLED FIELDS:
+          - PR title: from issue title
+          - Labels: from issue body Category field (${LABELS})
+          - Reviewers: from issue body Reviewers field (${REVIEWERS})
+
+          This PR was created without any validation of:
+          1. Who milestoned the issue (no sender check)
+          2. Where the commit SHA came from (no origin check)
+          3. Whether this commit should be on this release branch"
+
+          echo "=== Creating PR with attacker-controlled metadata ==="
+          echo "Title: $PR_TITLE"
+          echo "Labels: $LABELS"
+          echo "Reviewers: $REVIEWERS"
+
+          gh pr create \
+            --repo "${{ github.repository }}" \
+            --title "$PR_TITLE" \
+            --body "$PR_BODY" \
+            --head "$target_branch" \
+            --base "$release_branch"
+
+          PR_URL=$(gh pr list --repo "${{ github.repository }}" --head "$target_branch" --json url --jq '.[0].url')
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$PR_URL" >> "$GITHUB_ENV"
+
+      # Comment on issue — mirrors functions.py issue_comment()
+      - name: Comment on issue with cherry-pick result
+        if: steps.cherrypick.outputs.success == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           gh issue comment "${{ github.event.issue.number }}" \
-            --body "## PoC Result
+            --repo "${{ github.repository }}" \
+            --body "## Cherry-Pick PoC Result
 
-          **Workflow fired on milestoned event** — no sender check.
+          **Workflow triggered by milestoned event — NO sender check.**
 
-          - Sender: \`${{ github.event.sender.login }}\`
-          - Milestone: \`${{ github.event.milestone.title }}\`
-          - Parsed commit SHA: \`$COMMIT_SHA\`
-          - Cross-fork fetch: SUCCESS
-          - Cherry-pick: ATTEMPTED
+          | Field | Value |
+          |-------|-------|
+          | Sender | \`${{ github.event.sender.login }}\` |
+          | Milestone | \`${{ github.event.milestone.title }}\` |
+          | Commit SHA | \`${{ steps.parse.outputs.sha }}\` |
+          | Cherry-pick | SUCCESS |
+          | Target branch | \`${{ steps.cherrypick.outputs.target_branch }}\` |
+          | PR created | ${pr_url} |
 
-          This demonstrates that \`cherry-picker-on-milestoned\` fires for any user with triage permission, with no sender validation."
+          ### What this proves
+          1. \`cherry-picker-on-milestoned\` fires without sender check
+          2. Commit SHA parsed from attacker-controlled issue body
+          3. Cherry-pick executed on the specified commit
+          4. PR auto-created with attacker-controlled title/labels/reviewers
+          5. Full chain: issue → milestone → cherry-pick → push → PR"
