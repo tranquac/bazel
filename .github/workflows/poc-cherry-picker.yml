@@ -35,7 +35,7 @@ jobs:
           ${{ github.event.issue.body }}
           BODY_EOF
           )
-          COMMIT_SHA=$(echo "$ISSUE_BODY" | sed -n '/### Commit IDs/{n;n;p;}' | tr -d '[:space:]')
+          COMMIT_SHA=$(echo "$ISSUE_BODY" | grep -oE '[0-9a-f]{40}' | head -1)
           echo "Parsed commit SHA: $COMMIT_SHA"
           echo "sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
 
